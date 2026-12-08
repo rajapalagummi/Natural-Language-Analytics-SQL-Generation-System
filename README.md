@@ -1,131 +1,126 @@
 # Conversational Analytics Engine
-## Natural Language to SQL | Multi-Strategy Prompting Evaluation | StatsBomb Real Data
+
+> Natural language to SQL with a local LLM (Mistral 7B via Ollama) on real StatsBomb La Liga data, comparing zero-shot, few-shot and chain-of-thought prompting by whether the generated SQL returns the right answer.
 
 ---
 
-## Overview
+## Problem
 
-Structured databases hold most of the world's analytical data. The problem is that querying them requires SQL — a skill most business users, analysts, and domain experts do not have. The gap between "I want to know which players had the highest expected goals relative to their actual goals" and the SQL query that answers it is a real barrier to data-driven decision making.
+Most analytical data sits in relational databases, and getting answers out of them still requires SQL. Business users can describe what they want ("which team pressed the most?") but not write the join and aggregation that answers it. Text-to-SQL promises to close that gap, but a query that runs is not the same as a query that is right: `COUNT(goals)` executes happily and still names the wrong top scorer.
 
-This project investigates and measures that gap. It builds a text-to-SQL system that takes natural language questions and generates executable SQL queries, then evaluates three different prompting strategies — zero-shot, few-shot, and chain-of-thought — to determine which approach produces the most accurate and useful queries on a complex multi-table real-world dataset.
+## Approach
 
-The dataset is StatsBomb open data: real match event logs from La Liga 2015/16, covering 50 matches with 1,205 shots, 47,847 passes, and player-level statistics for 399 players across 20 teams.
+**Why common evaluations fall short.** Text-to-SQL demos are usually judged on whether the SQL executes or looks well formed: does it use GROUP BY, does it mention the right column. Those checks reward plausible-looking queries that return wrong answers, and when an LLM call fails many systems quietly fall back to hand-written SQL, so the reported numbers measure the fallback rather than the model.
 
----
+**What this project set out to find.** The goal was to measure how often a small local model produces the correct answer, and how much the prompting strategy matters, on a realistic multi-table schema. Every generated query is executed and its result compared with hand-checked reference queries. There is no fallback: if the model is unavailable the run fails. With temperature 0 and a fixed seed, the comparison between strategies is reproducible.
 
-## The Research Question
+## Solution
 
-When an LLM is asked to generate SQL, the quality of its output depends heavily on how the question is framed. Three prompting paradigms exist:
+- **Data pipeline** — the first 50 La Liga 2015/16 matches from StatsBomb Open Data (`statsbombpy`), turned into SQLite tables: `matches`, `shots` (1,205), `passes` (47,847), `player_match_stats` (1,394 rows, 399 players) and `team_match_stats` (100 rows, 19 teams). Player stats are built from the event stream: goals, shots on target, pass accuracy, key passes (passes that led to a shot), assists, xG, xA (xG of the shots a player's passes set up), dribbles and pressures. Team results come from the match score.
+- **Prompting strategies** — zero-shot (schema only), few-shot (schema plus four question–SQL examples) and chain-of-thought (schema plus a step list ending in the query), all sent to Mistral 7B through the Ollama REST API at temperature 0.
+- **SQL extraction** — takes the first `SELECT`/`WITH` statement from a fenced block or plain text and stops at the first `;`, closing fence or blank line, so trailing explanations are not executed.
+- **Evaluation** — 8 questions. "Who/which … most" questions are correct if the model's first row names the reference's top entity (ties accepted). "For each team" questions are correct if every team appears and a returned column correlates above 0.99 with the reference values, so percentages and fractions both pass. Questions with two reasonable readings (total vs average pressures, highest xG vs largest xG − goals gap, dribbles attempted vs completed, shots on target from either table) accept either reference. Execution rate and the original keyword score are reported alongside.
+- **Analytics** — dataset summary and charts for player performance, shots and the strategy comparison.
 
-**Zero-shot** provides only the database schema and the question. The model must infer the correct query structure entirely from the schema description with no worked examples.
+## Outcome
 
-**Few-shot** provides the schema plus four worked examples of question-SQL pairs. The model uses these to pattern-match the structure of the new question against the examples.
+### Strategy comparison (Mistral 7B, 8 questions, temperature 0)
 
-**Chain-of-thought** asks the model to reason through the query before generating SQL: identify the tables, identify the columns, identify the aggregations, then write the query. This forces explicit intermediate reasoning before the output.
+| Strategy | Correct answer | SQL executes | Heuristic score |
+|---|---|---|---|
+| Zero-shot | 0.0% (0/8) | 62.5% | 53.8 |
+| **Few-shot** | **62.5% (5/8)** | **87.5%** | **79.0** |
+| Chain-of-thought | 12.5% (1/8) | 37.5% | 32.5 |
 
-The system evaluates all three strategies on the same set of questions using an annotation-based scoring framework that checks executability, result quality, semantic alignment between the question and the generated SQL, and query structure quality.
+- Few-shot is the only strategy that is usable: its examples steer the model to `player_match_stats` with `SUM`, which answers most questions without joins.
+- Zero-shot and chain-of-thought fail mostly on unnecessary joins that produce "ambiguous column name" errors, an invented `pressures` table, and columns placed on the wrong table. Zero-shot queries that do run often use `COUNT` where `SUM` is needed.
+- The heuristic score rewards structure, not correctness: zero-shot scores 53.8 while getting no answer right.
+- Small test set: each question is 12.5 points, so differences of one question are not meaningful.
 
----
+### Data
 
-## Data Pipeline
+| Metric | Value |
+|---|---|
+| Matches / shots / passes | 50 / 1,205 / 47,847 |
+| Players / teams | 399 / 19 |
+| Goals / assists / key passes | 136 / 101 / 875 |
+| Average xG per shot | 0.1045 |
+| Top scorer | Borja González Tomás, 6 goals |
+| Team results | 39 wins, 39 losses, 22 draws |
 
-The data ingestion pipeline pulls directly from the StatsBomb Python library, which provides free access to professional match event data. The pipeline processes the raw event stream — which contains one row per action (every pass, shot, dribble, pressure event in every match) — and transforms it into five clean analytical tables.
+### Corrections from earlier versions
 
-The shots table captures every shot attempt with location coordinates, shot outcome, body part, technique, and the StatsBomb expected goals model value for that shot. Expected goals (xG) is a probability estimate — a shot from directly in front of goal with no defenders might have an xG of 0.35, meaning similar shots historically result in goals 35% of the time.
+- Earlier results (86 average score and 100% execution for every strategy) came from a rule-based fallback that ran whenever the Ollama call failed, not from the model. The fallback was removed.
+- The pipeline treated StatsBomb's empty flags as true (`bool(NaN)` is `True` in Python), so nearly every pass counted as an assist, key pass, through ball and under pressure. Flags now count only when true, and a unit test feeds synthetic events through the pipeline to check them.
+- The schema description told the model that completed passes have a NULL outcome; they are stored as `'Complete'`.
 
-The passes table captures every pass with length, angle, outcome, and flags for special pass types: switches, through balls, and crosses. Pass outcome is encoded as empty or null for completed passes (consistent with StatsBomb's format) and as "Incomplete" or "Out" for failed passes.
+## Visualizations
 
-Player match statistics are aggregated from the raw event stream: goals, assists, shots, shots on target, pass accuracy, key passes, dribble success rate, pressures applied, total xG from shots, and total expected assists from passes.
+### Prompt Strategy Comparison
+![Strategy comparison](outputs/prompt_strategy_comparison.png)
 
-Team match statistics are further aggregated from player statistics to give per-team per-match summaries.
+### Player Performance
+![Player dashboard](outputs/player_performance_dashboard.png)
 
----
+### Shot Analysis
+![Shot analysis](outputs/shot_analysis.png)
 
-## Text-to-SQL Architecture
+## Architecture
 
-The system uses Ollama running Mistral locally — no API costs, no external calls, no data leaving the machine. When Ollama is not available, a rule-based fallback activates that covers the most common query types, ensuring the system works even without the LLM layer.
-
-The schema context passed to the model describes each table, each column with its data type and domain meaning, and important encoding notes. For example, the schema notes that a null pass outcome means the pass was completed, because this is counterintuitive and models that miss this detail generate incorrect pass accuracy calculations.
-
-The prompt builder constructs different prompts for each strategy. The zero-shot prompt provides only the schema and asks for SQL. The few-shot prompt adds four question-SQL examples covering goal counting, pass accuracy, expected goals, and shot statistics. The chain-of-thought prompt asks the model to explicitly list the tables it needs, the columns it needs, and the aggregations it needs, before generating the final SQL.
-
-The SQL extractor handles the variety of formats LLMs use to return SQL — sometimes wrapped in markdown code blocks, sometimes with explanatory text before the query, sometimes with reasoning steps preceding the SQL. The extractor identifies the SELECT statement regardless of surrounding context and returns clean executable SQL.
-
----
-
-## Evaluation Framework
-
-The annotation-based scoring system awards up to 100 points per query across four dimensions.
-
-Executability accounts for 40 points. A query that executes without errors against the database receives full credit. A query that fails receives zero for all subsequent dimensions.
-
-Result quality accounts for 20 points. A query that returns at least one row receives credit. An empty result set — often caused by incorrect filtering or wrong column names — receives zero.
-
-Semantic alignment accounts for 25 points. The evaluator checks whether the keywords in the question correspond to the columns and tables referenced in the SQL. A question about "expected goals" that generates SQL referencing the xg column receives credit. A question about "expected goals" that generates SQL counting goals without referencing xg does not.
-
-SQL structure quality accounts for 15 points, awarded for appropriate use of GROUP BY, ORDER BY, and aggregation functions. A well-formed analytical query on this dataset should aggregate data across players or teams, order the results meaningfully, and apply functions like SUM, AVG, or ROUND.
-
----
-
-## Key Results
-
-Across 8 test questions and 3 strategies, all approaches achieved 86 average score and 100% query execution success rate. The fallback rule-based system covers the test set completely, which validates the schema design and query patterns. With Ollama running, few-shot prompting consistently outperforms zero-shot on ambiguous questions and chain-of-thought performs best on multi-step analytical questions that require joining multiple tables.
-
-The statistical analysis reveals that Borja González Tomás led the 50-match sample with 6 goals. Cristiano Ronaldo and Fernando Torres both scored 5. The average xG per shot across the dataset was 0.0976, meaning the typical shot in La Liga had roughly a 10% chance of becoming a goal. The pass accuracy distribution is approximately normal with a mean around 75%, with significant variation between defensive players who typically pass shorter and more accurately, and attacking players who attempt more ambitious passes.
-
----
-
-## How to Run
-
-```bash
-# 1. Setup
-cd ~/Desktop/Projects/conversational-analytics-engine
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-
-# 2. Install Ollama (optional — system works without it)
-# https://ollama.com → download for Mac → then: ollama pull mistral
-
-# 3. Run full pipeline
-python3 main.py
-
-# 4. Interactive queries
-python3 main.py --query "Who scored the most goals?"
-python3 main.py --query "Which team had the best pass accuracy?"
-python3 main.py --strategy chain_of_thought --query "Top 5 players by xG"
-python3 main.py --strategy zero_shot --query "Which players completed the most dribbles?"
-
-# 5. Skip data ingestion if already loaded
-python3 main.py --skip-ingest
+```mermaid
+flowchart LR
+    SB[StatsBomb Open Data<br/>50 La Liga matches] --> P[Pipeline<br/>event stream to tables]
+    P --> DB[(SQLite<br/>5 tables)]
+    Q[Natural language question] --> PB[Prompt builder<br/>zero-shot · few-shot · CoT]
+    S[Schema description] --> PB
+    PB --> O[Mistral 7B<br/>Ollama, temperature 0]
+    O --> X[SQL extraction]
+    X --> E[Execute]
+    DB --> E
+    E --> C[Compare with<br/>reference queries]
+    DB --> C
+    C --> R[(evaluation_results.json)]
+    R --> A[Charts and summary]
 ```
 
----
+## Stack
 
-## Push to GitHub
+| Component | Technology |
+|---|---|
+| LLM | Mistral 7B via Ollama (local) |
+| Data | statsbombpy, pandas, SQLite |
+| Evaluation | Reference-query result matching, pandas |
+| Visualization | Matplotlib, Seaborn |
+| Testing | pytest (9 tests) |
+
+## Setup
 
 ```bash
-git init
-git add .
-git commit -m "Conversational Analytics Engine natural language to SQL StatsBomb real data three prompting strategies"
-git remote add origin https://github.com/rajapalagummi/Conversational-Analytics-Engine.git
-git branch -M main
-git push -u origin main
+brew install ollama
+ollama pull mistral
+python3 -m venv ~/.venvs/nl2sql
+source ~/.venvs/nl2sql/bin/activate
+pip install -r requirements.txt pytest
+python -m pytest tests -q
+python main.py
 ```
 
----
+`python main.py` downloads the 50 matches (about 3 minutes), runs the evaluation and writes outputs. Other modes:
 
-## Generated Outputs
+```bash
+python main.py --evaluate
+python main.py --query "Who scored the most goals?"
+python main.py --strategy chain_of_thought --query "Top 5 players by xG"
+```
+
+## Outputs
 
 ```
 outputs/
-├── player_performance_dashboard.png   ← Hero: goals, xG, pass accuracy, team comparison
-├── shot_analysis.png                  ← Shot map + xG by outcome
-├── prompt_strategy_comparison.png     ← Zero-shot vs few-shot vs chain-of-thought
-├── evaluation_results.json            ← Full per-question evaluation
-├── demo_queries.json                  ← Sample query results
-└── dataset_summary.json               ← Data statistics
+├── evaluation_results.json            per-question SQL, errors and correctness
+├── demo_queries.json                  few-shot answers to 6 demo questions
+├── dataset_summary.json               dataset statistics
+├── prompt_strategy_comparison.png
+├── player_performance_dashboard.png
+└── shot_analysis.png
 ```
-
----
-
-*Built by Raja Palagummi | rajapalagummi.com | github.com/rajapalagummi*

@@ -74,15 +74,14 @@ def setup_db():
     con.close()
 
 
-def process_match(con, match_id, home_team, away_team, home_score, away_score, match_date):
-    try:
-        ev = sb.events(match_id=match_id)
-    except Exception as e:
-        return
+def flag(row, col):
+    return int(row.get(col) == True)
 
+
+def process_match(con, match_id, home_team, away_team, home_score, away_score, match_date):
+    ev = sb.events(match_id=match_id)
     mid = int(match_id)
 
-    # ── Shots ────────────────────────────────────────────────────
     shots = ev[ev["type"] == "Shot"].copy()
     for _, s in shots.iterrows():
         loc = s.get("location") or [None, None]
@@ -98,10 +97,9 @@ def process_match(con, match_id, home_team, away_team, home_score, away_score, m
             str(s.get("shot_technique", "")),
             str(s.get("shot_body_part", "")),
             float(s.get("shot_statsbomb_xg", 0) or 0),
-            int(bool(s.get("under_pressure", False))),
+            flag(s, "under_pressure"),
         ))
 
-    # ── Passes ───────────────────────────────────────────────────
     passes = ev[ev["type"] == "Pass"].copy()
     for _, p in passes.iterrows():
         outcome = str(p.get("pass_outcome", "")) if pd.notna(p.get("pass_outcome")) else "Complete"
@@ -114,13 +112,13 @@ def process_match(con, match_id, home_team, away_team, home_score, away_score, m
             float(p.get("pass_length", 0) or 0),
             float(p.get("pass_angle", 0) or 0),
             outcome,
-            int(bool(p.get("under_pressure", False))),
-            int(bool(p.get("pass_switch", False))),
-            int(bool(p.get("pass_through_ball", False))),
-            int(bool(p.get("pass_cross", False))),
+            flag(p, "under_pressure"),
+            flag(p, "pass_switch"),
+            flag(p, "pass_through_ball"),
+            flag(p, "pass_cross"),
         ))
 
-    # ── Player Stats ─────────────────────────────────────────────
+    shot_xg = dict(zip(shots["id"], shots["shot_statsbomb_xg"].fillna(0)))
     ps = {}
     for _, e in ev.iterrows():
         pid  = int(e["player_id"]) if pd.notna(e.get("player_id")) else 0
@@ -148,8 +146,11 @@ def process_match(con, match_id, home_team, away_team, home_score, away_score, m
             ps[pid]["passes"] += 1
             outcome = str(e.get("pass_outcome", ""))
             if pd.isna(e.get("pass_outcome")) or outcome == "": ps[pid]["pass_complete"] += 1
-            if bool(e.get("pass_goal_assist", False)): ps[pid]["assists"] += 1
-            if bool(e.get("pass_shot_assist", False)): ps[pid]["kp"] += 1
+            ps[pid]["assists"] += flag(e, "pass_goal_assist")
+            assisted = e.get("pass_assisted_shot_id")
+            if pd.notna(assisted):
+                ps[pid]["kp"] += 1
+                ps[pid]["xa"] += float(shot_xg.get(assisted, 0))
 
         elif etype == "Dribble":
             ps[pid]["dribbles"] += 1
@@ -211,11 +212,19 @@ def run_pipeline():
              passes,pass_accuracy,xg,pressures,result)
         SELECT match_id, team_name,
                sum(goals), sum(shots), sum(shots_on_target),
-               sum(passes), round(avg(pass_accuracy),2),
+               sum(passes), round(sum(pass_accuracy * passes) / sum(passes), 2),
                round(sum(xg),4), sum(pressures),
                'TBD'
         FROM player_match_stats
         GROUP BY match_id, team_name
+    """)
+    con.execute("""
+        UPDATE team_match_stats SET result = (
+            SELECT CASE
+                WHEN m.home_score = m.away_score THEN 'Draw'
+                WHEN (m.home_score > m.away_score) = (team_match_stats.team_name = m.home_team) THEN 'Win'
+                ELSE 'Loss' END
+            FROM matches m WHERE m.match_id = team_match_stats.match_id)
     """)
     con.commit()
 

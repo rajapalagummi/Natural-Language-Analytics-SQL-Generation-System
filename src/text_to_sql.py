@@ -8,7 +8,6 @@ import os
 import json
 import time
 import sqlite3
-import subprocess
 import warnings
 import pandas as pd
 from datetime import datetime
@@ -33,18 +32,18 @@ shots (shot_id, match_id, player_id, player_name, team_name, minute, x, y,
 
 passes (pass_id, match_id, player_id, player_name, team_name, minute, length, angle,
         outcome, under_pressure, switch_pass, through_ball, cross_pass)
-  -- One row per pass. outcome: '' or NULL means completed pass. 'Incomplete','Out' mean failed.
+  -- One row per pass. outcome: 'Complete' means completed pass. 'Incomplete','Out','Pass Offside','Unknown','Injury Clearance' mean not completed.
   -- length: pass distance in metres. switch_pass: long diagonal switch. through_ball: played through.
 
 player_match_stats (id, match_id, player_id, player_name, team_name, position,
                     goals, assists, shots, shots_on_target, passes, pass_accuracy,
                     key_passes, dribbles, dribble_success_pct, pressures, xg, xa)
   -- Aggregated per player per match. pass_accuracy: percentage (0-100).
-  -- xg: expected goals from shots. xa: expected assists from passes.
+  -- xg: expected goals from shots. xa: xG of shots this player's passes set up. key_passes: passes leading to a shot.
 
 team_match_stats (id, match_id, team_name, goals, shots, shots_on_target,
                   passes, pass_accuracy, xg, pressures, result)
-  -- Aggregated per team per match. result: 'Win','Draw','Loss','TBD'.
+  -- Aggregated per team per match. result: 'Win','Draw','Loss'.
 """
 
 # ── Few-shot examples ──────────────────────────────────────────────────────────
@@ -69,46 +68,18 @@ FEW_SHOT_EXAMPLES = [
 
 
 def call_ollama(prompt: str, model: str = "mistral") -> str:
-    """Call Ollama REST API — no terminal escape codes"""
-    try:
-        import urllib.request, json
-        data = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode()
-        req = urllib.request.Request(
-            "http://localhost:11434/api/generate",
-            data=data, headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req, timeout=60) as r:
-            result = json.loads(r.read().decode())
-            response = result.get("response", "").strip()
-            if not response:
-                return _fallback_sql(prompt)
-            return response
-    except Exception:
-        return _fallback_sql(prompt)
-
-
-def _fallback_sql(prompt: str) -> str:
-    """Rule-based fallback when Ollama is not available"""
-    prompt_lower = prompt.lower()
-
-    if any(w in prompt_lower for w in ["goal", "scored", "score"]):
-        return "SELECT player_name, team_name, SUM(goals) as total_goals FROM player_match_stats GROUP BY player_name, team_name ORDER BY total_goals DESC LIMIT 10"
-    elif any(w in prompt_lower for w in ["pass accuracy", "passing"]):
-        return "SELECT player_name, team_name, ROUND(AVG(pass_accuracy),2) as avg_pass_accuracy, SUM(passes) as total_passes FROM player_match_stats WHERE passes > 20 GROUP BY player_name, team_name ORDER BY avg_pass_accuracy DESC LIMIT 10"
-    elif any(w in prompt_lower for w in ["xg", "expected goal"]):
-        return "SELECT player_name, team_name, ROUND(SUM(xg),3) as total_xg, SUM(goals) as actual_goals FROM player_match_stats GROUP BY player_name, team_name ORDER BY total_xg DESC LIMIT 10"
-    elif any(w in prompt_lower for w in ["shot", "attempt"]):
-        return "SELECT player_name, team_name, SUM(shots) as total_shots, SUM(shots_on_target) as on_target FROM player_match_stats GROUP BY player_name, team_name ORDER BY total_shots DESC LIMIT 10"
-    elif any(w in prompt_lower for w in ["dribble", "dribbling"]):
-        return "SELECT player_name, team_name, SUM(dribbles) as total_dribbles, ROUND(AVG(dribble_success_pct),2) as avg_success_pct FROM player_match_stats WHERE dribbles > 5 GROUP BY player_name, team_name ORDER BY total_dribbles DESC LIMIT 10"
-    elif any(w in prompt_lower for w in ["assist", "key pass"]):
-        return "SELECT player_name, team_name, SUM(assists) as total_assists, SUM(key_passes) as key_passes FROM player_match_stats GROUP BY player_name, team_name ORDER BY total_assists DESC LIMIT 10"
-    elif any(w in prompt_lower for w in ["team", "club", "win", "best"]):
-        return "SELECT team_name, SUM(goals) as goals, COUNT(CASE WHEN result='Win' THEN 1 END) as wins, ROUND(AVG(pass_accuracy),2) as avg_pass_acc FROM team_match_stats GROUP BY team_name ORDER BY wins DESC LIMIT 10"
-    elif any(w in prompt_lower for w in ["pressure", "press"]):
-        return "SELECT team_name, ROUND(AVG(pressures),1) as avg_pressures FROM team_match_stats GROUP BY team_name ORDER BY avg_pressures DESC LIMIT 10"
-    else:
-        return "SELECT player_name, team_name, SUM(goals) as goals, ROUND(SUM(xg),3) as xg, SUM(shots) as shots FROM player_match_stats GROUP BY player_name, team_name ORDER BY goals DESC LIMIT 10"
+    import urllib.request
+    data = json.dumps({"model": model, "prompt": prompt, "stream": False,
+                       "options": {"temperature": 0, "seed": 42}}).encode()
+    req = urllib.request.Request(
+        "http://localhost:11434/api/generate",
+        data=data, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        response = json.loads(r.read().decode()).get("response", "").strip()
+    if not response:
+        raise RuntimeError("Ollama returned an empty response")
+    return response
 
 
 def build_prompt(question: str, strategy: str = "few_shot") -> str:
@@ -157,44 +128,16 @@ SQL (only the final query, no explanation):"""
 
 def extract_sql(response: str) -> str:
     import re
-    # Strip ANSI escape sequences completely
-    response = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', ' ', response)
-    # Collapse multiple spaces
-    response = re.sub(r' +', ' ', response)
-    response = ''.join(c if ord(c) < 128 else '' for c in response)
-    """Extract clean SQL from LLM response"""
-    # Normalize smart quotes and unicode punctuation from LLM output
     for old_char, new_char in [('\u201c','"'),('\u201d','"'),('\u2018',"'"),('\u2019',"'"),('\u2013','-'),('\u2014','-')]:
         response = response.replace(old_char, new_char)
-    response = response.replace('\u201c', '"').replace('\u201d', '"').replace('\u2018', "'").replace('\u2019', "'")
-    response = ''.join(c if ord(c) < 128 else ' ' for c in response)
-    import re
-    response = re.sub(r'\s+', ' ', response)
-    lines = response.strip().split("\n")
-    sql_lines = []
-    in_sql = False
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.upper().startswith(("SELECT","WITH","INSERT","UPDATE")):
-            in_sql = True
-        if in_sql:
-            if stripped.startswith("```") or stripped.lower() in ["steps:", "explanation:", ""]:
-                if sql_lines:
-                    break
-                continue
-            sql_lines.append(stripped)
-
-    if sql_lines:
-        return " ".join(sql_lines)
-
-    # Fallback: find SELECT in response
-    import re
-    match = re.search(r'(SELECT\s+.+?)(?:\n\n|$)', response, re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-
-    return response.strip()
+    response = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', ' ', response)
+    candidates = re.findall(r"```(?:sql)?(.*?)```", response, re.DOTALL | re.IGNORECASE) + [response]
+    for flags in (0, re.IGNORECASE):
+        for text in candidates:
+            match = re.search(r"\b(SELECT|WITH)\b.*?(?=;|```|\n\s*\n|$)", text, re.DOTALL | flags)
+            if match:
+                return " ".join(match.group(0).split())
+    return " ".join(response.split())
 
 
 def execute_sql(sql: str) -> tuple:
@@ -277,31 +220,72 @@ def score_query_accuracy(question: str, sql: str, result_df) -> dict:
     }
 
 
-def run_evaluation(output_dir: str = "outputs") -> dict:
-    """
-    Evaluate all three prompting strategies on a test set
-    Compares zero-shot vs few-shot vs chain-of-thought
-    """
-    os.makedirs(output_dir, exist_ok=True)
+TEST_SET = [
+    ("Who scored the most goals across all matches?", "top", [
+        "SELECT player_name, SUM(goals) AS v FROM player_match_stats GROUP BY player_name ORDER BY v DESC",
+    ]),
+    ("Which players had the most shots on target?", "top", [
+        "SELECT player_name, SUM(shots_on_target) AS v FROM player_match_stats GROUP BY player_name ORDER BY v DESC",
+        "SELECT player_name, COUNT(*) AS v FROM shots WHERE outcome IN ('Goal', 'Saved') GROUP BY player_name ORDER BY v DESC",
+    ]),
+    ("What is the average pass accuracy for each team?", "all", [
+        "SELECT team_name, AVG(pass_accuracy) AS v FROM team_match_stats GROUP BY team_name",
+        "SELECT team_name, AVG(CASE WHEN outcome IS NULL OR outcome = '' THEN 1.0 ELSE 0 END) AS v FROM passes GROUP BY team_name",
+    ]),
+    ("Which players completed the most dribbles successfully?", "top", [
+        "SELECT player_name, SUM(dribbles * dribble_success_pct / 100.0) AS v FROM player_match_stats GROUP BY player_name ORDER BY v DESC",
+        "SELECT player_name, SUM(dribbles) AS v FROM player_match_stats GROUP BY player_name ORDER BY v DESC",
+    ]),
+    ("Which team applied the most pressing pressure?", "top", [
+        "SELECT team_name, SUM(pressures) AS v FROM team_match_stats GROUP BY team_name ORDER BY v DESC",
+        "SELECT team_name, AVG(pressures) AS v FROM team_match_stats GROUP BY team_name ORDER BY v DESC",
+    ]),
+    ("Who had the highest expected goals (xG) vs actual goals?", "top", [
+        "SELECT player_name, SUM(xg) AS v FROM player_match_stats GROUP BY player_name ORDER BY v DESC",
+        "SELECT player_name, SUM(xg) - SUM(goals) AS v FROM player_match_stats GROUP BY player_name ORDER BY v DESC",
+    ]),
+    ("Which players created the most key passes?", "top", [
+        "SELECT player_name, SUM(key_passes) AS v FROM player_match_stats GROUP BY player_name ORDER BY v DESC",
+    ]),
+    ("What was the shot conversion rate for each team?", "all", [
+        "SELECT team_name, SUM(goals) * 1.0 / SUM(shots) AS v FROM team_match_stats GROUP BY team_name",
+        "SELECT team_name, AVG(CASE WHEN outcome = 'Goal' THEN 1.0 ELSE 0 END) AS v FROM shots GROUP BY team_name",
+    ]),
+]
 
-    test_questions = [
-        "Who scored the most goals across all matches?",
-        "Which players had the most shots on target?",
-        "What is the average pass accuracy for each team?",
-        "Which players completed the most dribbles successfully?",
-        "Which team applied the most pressing pressure?",
-        "Who had the highest expected goals (xG) vs actual goals?",
-        "Which players created the most key passes?",
-        "What was the shot conversion rate for each team?",
-    ]
+
+def matches_reference(df, ref, check: str) -> bool:
+    import numpy as np
+    if df is None or df.empty:
+        return False
+    key = next((c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])), None)
+    if key is None:
+        return False
+    if check == "top":
+        winners = set(ref.loc[np.isclose(ref["v"], ref["v"].iloc[0]), ref.columns[0]])
+        return df[key].iloc[0] in winners
+    gold = ref.set_index(ref.columns[0])["v"]
+    model = df.drop_duplicates(key).set_index(key)
+    if set(model.index) != set(gold.index):
+        return False
+    numeric = model.select_dtypes("number")
+    return any(numeric[c].reindex(gold.index).astype(float).corr(gold) > 0.99 for c in numeric.columns)
+
+
+def is_correct(df, references: list, check: str) -> bool:
+    return any(matches_reference(df, execute_sql(sql)[0], check) for sql in references)
+
+
+def run_evaluation(output_dir: str = "outputs") -> dict:
+    os.makedirs(output_dir, exist_ok=True)
 
     strategies  = ["zero_shot", "few_shot", "chain_of_thought"]
     results     = {s: [] for s in strategies}
     all_results = []
 
-    print(f"[Evaluator] Testing {len(test_questions)} questions × {len(strategies)} strategies...")
+    print(f"[Evaluator] Testing {len(TEST_SET)} questions × {len(strategies)} strategies...")
 
-    for q in test_questions:
+    for q, check, references in TEST_SET:
         for strategy in strategies:
             prompt   = build_prompt(q, strategy)
             response = call_ollama(prompt)
@@ -315,26 +299,28 @@ def run_evaluation(output_dir: str = "outputs") -> dict:
                 "sql":       sql,
                 "error":     err,
                 "n_rows":    len(df) if df is not None else 0,
+                "correct":   is_correct(df, references, check),
                 "score":     eval_r["score"],
                 "grade":     eval_r.get("grade", "F"),
             }
             results[strategy].append(result)
             all_results.append(result)
 
-    # Aggregate scores
     summary = {}
     for strategy in strategies:
-        scores = [r["score"] for r in results[strategy]]
+        rows = results[strategy]
         summary[strategy] = {
-            "avg_score":        round(sum(scores)/len(scores), 1),
-            "success_rate":     round(sum(1 for r in results[strategy] if r["n_rows"] > 0)/len(results[strategy])*100, 1),
-            "avg_rows":         round(sum(r["n_rows"] for r in results[strategy])/len(results[strategy]), 1),
+            "execution_accuracy": round(sum(r["correct"] for r in rows) / len(rows) * 100, 1),
+            "success_rate":       round(sum(1 for r in rows if r["error"] is None) / len(rows) * 100, 1),
+            "avg_score":          round(sum(r["score"] for r in rows) / len(rows), 1),
+            "avg_rows":           round(sum(r["n_rows"] for r in rows) / len(rows), 1),
         }
 
-    # Save
     eval_output = {
         "evaluated_at":  datetime.now().isoformat(),
-        "n_questions":   len(test_questions),
+        "model":         "mistral",
+        "temperature":   0,
+        "n_questions":   len(TEST_SET),
         "strategies":    strategies,
         "summary":       summary,
         "detailed":      all_results,
@@ -346,7 +332,7 @@ def run_evaluation(output_dir: str = "outputs") -> dict:
 
     print(f"\n[Evaluator] Strategy Comparison:")
     for s, m in summary.items():
-        print(f"  {s:20}: avg_score={m['avg_score']} | success={m['success_rate']}% | avg_rows={m['avg_rows']}")
+        print(f"  {s:20}: correct={m['execution_accuracy']}% | executes={m['success_rate']}% | heuristic_score={m['avg_score']}")
 
     return eval_output
 
